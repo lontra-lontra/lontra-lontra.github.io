@@ -11,100 +11,228 @@
   h1 { margin: 0 0 2rem; font-size: 1.5rem; font-weight: normal }
   input[type=text], textarea { box-sizing: border-box; width: 100%; padding: .5rem 0; border: 0;
          border-bottom: 1px solid var(--ink); border-radius: 0; background: none; color: inherit; font: inherit }
+  button { padding: .15rem 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer }
+  button:hover { text-decoration: underline; text-underline-offset: .2em }
   :focus-visible { outline: 1px solid var(--ink); outline-offset: 4px }
-  #link:focus, textarea:focus { outline: 0; box-shadow: 0 1px var(--ink) }
-  #result { margin: 2.5rem 0 }
-  #result p { margin: 0 0 1rem }
-  iframe { display: block; width: 100%; aspect-ratio: 16 / 9; border: 0 }
-  details, small { color: var(--faint) }
+  #box:focus, textarea:focus { outline: 0; box-shadow: 0 1px var(--ink) }
+  #video:not(:empty), #view { margin: 2.5rem 0 }
+  p { margin: 0 0 1rem }
+  ul { margin: 0; padding: 0; list-style: none }
+  #video iframe { display: block; width: 100%; aspect-ratio: 16 / 9; border: 0 }
+  .lister { position: absolute; width: 300px; height: 200px; visibility: hidden }
+  details, .faint { color: var(--faint) }
   summary { cursor: pointer }
-  textarea { height: 14rem; margin: 1rem 0 }
+  textarea { height: 14rem; margin: 1rem 0; white-space: pre; overflow-x: auto }
 </style>
 
 <h1>Trash-free YouTube</h1>
-<form id="form"><input type="text" id="link" aria-label="YouTube link" placeholder="YouTube link" autocomplete="off" autofocus></form>
-<div id="result" aria-live="polite"></div>
+<form id="form"><input type="text" id="box" aria-label="Search, or YouTube link" placeholder="Search, or YouTube link" autocomplete="off" autofocus></form>
+<div id="video" aria-live="polite"></div>
+<div id="view"></div>
 
 <details id="settings">
   <summary>Channels <span id="count"></span></summary>
-  <textarea id="list" aria-label="Allowed channels" spellcheck="false" placeholder="One channel per line: its @handle, its exact name, or both"></textarea>
+  <textarea id="list" aria-label="Allowed channels" spellcheck="false" placeholder="One channel per line: name @handle UC…"></textarea>
   <label>Import subscriptions.csv <input type="file" id="file" accept=".csv"></label>
 </details>
 
 <script>
+const player = "https://www.youtube-nocookie.com"
 const $ = id => document.getElementById(id)
 const clean = s => s.trim().normalize("NFC").toLowerCase()
-const lines = () => $("list").value.split("\n").map(clean).filter(Boolean)
-// "Ben Eater @BenEater" is matched by its handle, which is unique; "Ben Eater" by name.
-const channels = () => lines().map(line => line.match(/@\S+$/)?.[0] ?? line)
+// For searching: no accents, no capitals.
+const fold = s => s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase()
+
+function make(tag, text, onclick) {
+  const e = document.createElement(tag)
+  if (text) e.textContent = text
+  if (onclick) { e.type = "button"; e.onclick = onclick }
+  return e
+}
+
+/* Channels: "Ben Eater @BenEater UC…". The handle identifies pasted videos, or the
+   name if there is no handle. The id is needed to list the channel's videos. */
+
+const channels = () => $("list").value.split("\n").filter(line => line.trim()).map(line => {
+  const id = line.match(/\bUC[\w-]{22}(?=\s*$)/)?.[0]
+  const rest = id ? line.replace(id, "") : line
+  const handle = rest.match(/@\S+(?=\s*$)/)?.[0]
+  const name = (handle ? rest.replace(handle, "") : rest).trim()
+  return { id, name: name || handle || id, key: clean(handle ?? name) }
+})
 
 function save() {
   try { localStorage.trash_free_youtube = $("list").value } catch {}
   $("count").textContent = `(${channels().length})`
 }
 
-// The 11-character id in any usual form of YouTube link, or the id alone.
-function videoId(text) {
-  const m = text.trim().match(/^(?:.*(?:[?&]v=|youtu\.be\/|\/(?:shorts|live|embed)\/))?([\w-]{11})(?![\w-])/)
-  return m && m[1]
+/* Titles already seen, kept between visits. "" is a video that cannot be embedded. */
+
+let titles = {}
+try { titles = JSON.parse(localStorage.trash_free_youtube_titles || "{}") } catch {}
+function saveTitles() {
+  try { localStorage.trash_free_youtube_titles = JSON.stringify(titles) } catch {}
 }
 
-function say(text) {
-  const p = document.createElement("p")
-  p.textContent = text
-  $("result").replaceChildren(p)
+// Title and channel of a video, or null if YouTube will not embed it.
+async function about(id) {
+  const page = encodeURIComponent("https://www.youtube.com/watch?v=" + id)
+  const reply = await fetch(`${player}/oembed?format=json&url=${page}`)
+  if (reply.status === 429 || reply.status >= 500) throw new Error("refused")
+  return reply.ok ? reply.json() : null
+}
+
+function embed(path) {
+  const frame = make("iframe")
+  frame.referrerPolicy = "strict-origin-when-cross-origin"
+  frame.src = player + "/embed/" + path
+  return frame
+}
+
+// The ids of a channel's latest videos (up to 200), read from a hidden player.
+function videosOf(channel) {
+  return new Promise(resolve => {
+    const frame = embed(`videoseries?list=UU${channel.id.slice(2)}&enablejsapi=1`)
+    frame.className = "lister"
+    frame.onload = () => frame.contentWindow.postMessage('{"event":"listening","id":1}', player)
+    const finish = ids => {
+      clearTimeout(timer)
+      removeEventListener("message", hear)
+      frame.remove()
+      resolve(ids)
+    }
+    const hear = e => {
+      if (e.source !== frame.contentWindow || e.origin !== player) return
+      try {
+        const ids = JSON.parse(e.data).info?.playlist
+        if (ids?.length) finish(ids)
+      } catch {}
+    }
+    const timer = setTimeout(finish, 12000, [])
+    addEventListener("message", hear)
+    document.body.append(frame)
+  })
+}
+
+/* What is shown: all channels, or one open channel and its videos. */
+
+let open = null // { channel, ids, note }
+
+function draw() {
+  const text = $("box").value
+  const words = isLink(text) ? [] : fold(text).split(/\s+/).filter(Boolean)
+  const match = s => words.every(w => fold(s).includes(w))
+  const list = make("ul")
+  const row = (text, onclick) => {
+    const li = make("li")
+    li.append(make("button", text, onclick))
+    list.append(li)
+  }
+  if (!open) {
+    for (const c of channels()) if (match(c.name)) row(c.name, () => visit(c))
+    return $("view").replaceChildren(list)
+  }
+  const head = make("p")
+  const note = make("span", "  " + open.note)
+  note.className = "faint"
+  head.append(make("button", "← " + open.channel.name, leave), note)
+  for (const id of open.ids) if (titles[id] && match(titles[id])) row(titles[id], () => play(id, titles[id]))
+  $("view").replaceChildren(head, list)
+}
+
+function leave() {
+  open = null
+  $("box").value = ""
+  draw()
+}
+
+// Runs only when a channel is clicked.
+async function visit(channel) {
+  const here = open = { channel, ids: [], note: "…" }
+  $("box").value = ""
+  draw()
+  if (!channel.id) {
+    here.note = "add its id (UC…) to the end of its line, under Channels"
+    return draw()
+  }
+  here.ids = await videosOf(channel)
+  if (open !== here) return
+  const missing = here.ids.filter(id => titles[id] === undefined)
+  let refused = false
+  const count = () => {
+    const left = missing.length ? `${here.ids.length - missing.length} of ${here.ids.length}` : `${here.ids.length}`
+    here.note = !here.ids.length ? "no videos found" : refused ? left + ", YouTube refused the rest: try later" : left
+  }
+  const worker = async () => {
+    while (missing.length && !refused && open === here) {
+      const id = missing.shift()
+      try { titles[id] = (await about(id))?.title ?? "" }
+      catch { refused = true; missing.push(id) }
+    }
+  }
+  const redraw = setInterval(() => { if (open === here) { count(); draw() } }, 300)
+  await Promise.all([worker(), worker(), worker(), worker()])
+  clearInterval(redraw)
+  saveTitles()
+  if (open === here) { count(); draw() }
+}
+
+/* Watching */
+
+const isLink = text => /youtu\.?be/i.test(text) && /[/.]/.test(text)
+const videoId = text => text.match(/(?:[?&]v=|youtu\.be\/|\/(?:shorts|live|embed)\/)([\w-]{11})(?![\w-])/)?.[1]
+const say = text => $("video").replaceChildren(make("p", text))
+
+function play(id, title) {
+  say(title)
+  const frame = embed(id + "?rel=0&autoplay=1")
+  frame.title = title
+  frame.allow = "autoplay; fullscreen; encrypted-media; picture-in-picture"
+  frame.allowFullscreen = true
+  $("video").append(frame)
+  $("video").scrollIntoView({ block: "nearest" })
 }
 
 let latest = 0
-async function show(text) {
+async function check(text) {
   const mine = ++latest, id = videoId(text)
   if (!id) return say("This is not a YouTube video link.")
   say("…")
   let video
-  try {
-    const page = encodeURIComponent("https://www.youtube.com/watch?v=" + id)
-    const reply = await fetch("https://www.youtube.com/oembed?format=json&url=" + page)
-    if (mine !== latest) return
-    if (!reply.ok) return say("This video is private, missing, or cannot be embedded.")
-    video = await reply.json()
-  } catch {
-    if (mine === latest) say("YouTube cannot be reached.")
-    return
-  }
+  try { video = await about(id) }
+  catch { return mine === latest && say("YouTube cannot be reached.") }
   if (mine !== latest) return
+  if (!video) return say("This video is private, missing, or cannot be embedded.")
+  const keys = channels().map(c => c.key)
   const handle = decodeURIComponent(video.author_url.split("/").pop())
-  const list = channels()
-  if (!list.includes(clean(video.author_name)) && !list.includes(clean(handle)))
+  if (!keys.includes(clean(handle)) && !keys.includes(clean(video.author_name)))
     return say(`${video.author_name} is not on your list.`)
-  say(`${video.title} — ${video.author_name}`)
-  const player = document.createElement("iframe")
-  player.title = video.title
-  player.allow = "fullscreen; encrypted-media; picture-in-picture"
-  player.allowFullscreen = true
-  player.referrerPolicy = "strict-origin-when-cross-origin"
-  player.src = `https://www.youtube-nocookie.com/embed/${id}?rel=0`
-  $("result").append(player)
+  play(id, `${video.title} — ${video.author_name}`)
 }
 
-$("form").onsubmit = e => { e.preventDefault(); show($("link").value) }
-$("list").oninput = save
+$("form").onsubmit = e => { e.preventDefault(); if (isLink($("box").value)) check($("box").value) }
+$("box").oninput = draw
+$("list").oninput = () => { save(); if (!open) draw() }
 
 // Google Takeout's columns: channel id, address, name. Headings vary by language.
 $("file").onchange = async e => {
   const file = e.target.files[0]
   if (!file) return
-  const names = (await file.text()).split(/\r?\n/)
-    .map(line => line.match(/^"?UC[\w-]{22}"?,[^,]*,(.*)$/))
+  const found = (await file.text()).split(/\r?\n/)
+    .map(line => line.match(/^"?(UC[\w-]{22})"?,[^,]*,(.*)$/))
     .filter(Boolean)
-    .map(m => m[1].replace(/^"(.*)"$/, "$1").replaceAll('""', '"'))
-  if (!names.length) return say("No channels found in this file.")
-  const known = new Set(lines().map(line => line.replace(/\s*@\S+$/, "")))
-  $("list").value = [$("list").value.trim(), ...names.filter(n => !known.has(clean(n)))].filter(Boolean).join("\n")
+    .map(m => ({ id: m[1], name: m[2].replace(/^"(.*)"$/, "$1").replaceAll('""', '"') }))
+  if (!found.length) return say("No channels found in this file.")
+  const known = channels()
+  const fresh = found.filter(f => !known.some(c => c.id === f.id || clean(c.name) === clean(f.name)))
+  $("list").value = [$("list").value.trim(), ...fresh.map(f => `${f.name} ${f.id}`)].filter(Boolean).join("\n")
   save()
+  if (!open) draw()
 }
 
 try { $("list").value = localStorage.trash_free_youtube || "" } catch {}
 save()
+draw()
 if (!channels().length) $("settings").open = true
 if (location.protocol === "file:") say("Videos only play when this page is opened from a web address, not as a file.")
 </script>
