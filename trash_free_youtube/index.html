@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trash-free YouTube</title>
+<style>
+  :root { --ink: #111; --paper: #fff; --faint: #767676; color-scheme: light dark }
+  @media (prefers-color-scheme: dark) { :root { --ink: #eee; --paper: #111; --faint: #949494 } }
+  body { max-width: 50rem; margin: 12vh auto 4rem; padding: 0 1rem; background: var(--paper);
+         color: var(--ink); font: 1.1rem/1.5 "Latin Modern Roman", "CMU Serif", Georgia, serif }
+  h1 { margin: 0 0 2rem; font-size: 1.5rem; font-weight: normal }
+  input[type=text], textarea { box-sizing: border-box; width: 100%; padding: .5rem 0; border: 0;
+         border-bottom: 1px solid var(--ink); border-radius: 0; background: none; color: inherit; font: inherit }
+  :focus-visible { outline: 1px solid var(--ink); outline-offset: 4px }
+  #link:focus, textarea:focus { outline: 0; box-shadow: 0 1px var(--ink) }
+  #result { margin: 2.5rem 0 }
+  #result p { margin: 0 0 1rem }
+  iframe { display: block; width: 100%; aspect-ratio: 16 / 9; border: 0 }
+  details, small { color: var(--faint) }
+  summary { cursor: pointer }
+  textarea { height: 14rem; margin: 1rem 0 }
+</style>
+
+<h1>Trash-free YouTube</h1>
+<form id="form"><input type="text" id="link" aria-label="YouTube link" placeholder="YouTube link" autocomplete="off" autofocus></form>
+<div id="result" aria-live="polite"></div>
+
+<details id="settings">
+  <summary>Channels <span id="count"></span></summary>
+  <textarea id="list" aria-label="Allowed channels" spellcheck="false" placeholder="One channel per line: its @handle, its exact name, or both"></textarea>
+  <label>Import subscriptions.csv <input type="file" id="file" accept=".csv"></label>
+</details>
+
+<script>
+const $ = id => document.getElementById(id)
+const clean = s => s.trim().normalize("NFC").toLowerCase()
+const lines = () => $("list").value.split("\n").map(clean).filter(Boolean)
+// "Ben Eater @BenEater" is matched by its handle, which is unique; "Ben Eater" by name.
+const channels = () => lines().map(line => line.match(/@\S+$/)?.[0] ?? line)
+
+function save() {
+  try { localStorage.trash_free_youtube = $("list").value } catch {}
+  $("count").textContent = `(${channels().length})`
+}
+
+// The 11-character id in any usual form of YouTube link, or the id alone.
+function videoId(text) {
+  const m = text.trim().match(/^(?:.*(?:[?&]v=|youtu\.be\/|\/(?:shorts|live|embed)\/))?([\w-]{11})(?![\w-])/)
+  return m && m[1]
+}
+
+function say(text) {
+  const p = document.createElement("p")
+  p.textContent = text
+  $("result").replaceChildren(p)
+}
+
+let latest = 0
+async function show(text) {
+  const mine = ++latest, id = videoId(text)
+  if (!id) return say("This is not a YouTube video link.")
+  say("…")
+  let video
+  try {
+    const page = encodeURIComponent("https://www.youtube.com/watch?v=" + id)
+    const reply = await fetch("https://www.youtube.com/oembed?format=json&url=" + page)
+    if (mine !== latest) return
+    if (!reply.ok) return say("This video is private, missing, or cannot be embedded.")
+    video = await reply.json()
+  } catch {
+    if (mine === latest) say("YouTube cannot be reached.")
+    return
+  }
+  if (mine !== latest) return
+  const handle = decodeURIComponent(video.author_url.split("/").pop())
+  const list = channels()
+  if (!list.includes(clean(video.author_name)) && !list.includes(clean(handle)))
+    return say(`${video.author_name} is not on your list.`)
+  say(`${video.title} — ${video.author_name}`)
+  const player = document.createElement("iframe")
+  player.title = video.title
+  player.allow = "fullscreen; encrypted-media; picture-in-picture"
+  player.allowFullscreen = true
+  player.referrerPolicy = "strict-origin-when-cross-origin"
+  player.src = `https://www.youtube-nocookie.com/embed/${id}?rel=0`
+  $("result").append(player)
+}
+
+$("form").onsubmit = e => { e.preventDefault(); show($("link").value) }
+$("list").oninput = save
+
+// Google Takeout's columns: channel id, address, name. Headings vary by language.
+$("file").onchange = async e => {
+  const file = e.target.files[0]
+  if (!file) return
+  const names = (await file.text()).split(/\r?\n/)
+    .map(line => line.match(/^"?UC[\w-]{22}"?,[^,]*,(.*)$/))
+    .filter(Boolean)
+    .map(m => m[1].replace(/^"(.*)"$/, "$1").replaceAll('""', '"'))
+  if (!names.length) return say("No channels found in this file.")
+  const known = new Set(lines().map(line => line.replace(/\s*@\S+$/, "")))
+  $("list").value = [$("list").value.trim(), ...names.filter(n => !known.has(clean(n)))].filter(Boolean).join("\n")
+  save()
+}
+
+try { $("list").value = localStorage.trash_free_youtube || "" } catch {}
+save()
+if (!channels().length) $("settings").open = true
+if (location.protocol === "file:") say("Videos only play when this page is opened from a web address, not as a file.")
+</script>
+</html>
