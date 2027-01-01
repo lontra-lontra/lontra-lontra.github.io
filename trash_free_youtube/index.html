@@ -106,6 +106,14 @@ $("file").onchange = async e => {
 try { $("list").value = localStorage.trash_free_youtube || "" } catch {}
 save()
 if (!channels().length) $("settings").open = true
+
+// The browser script sends videos here as #v=ID.
+function fromAddress() {
+  const id = new URLSearchParams(location.hash.slice(1)).get("v")
+  if (id) show($("link").value = "https://www.youtube.com/watch?v=" + id)
+}
+addEventListener("hashchange", fromAddress)
+fromAddress()
 if (location.protocol === "file:") say("Videos only play when this page is opened from a web address, not as a file.")
 </script>
 </html>
